@@ -98,3 +98,17 @@ def resolve(prefix: str, field: str) -> str:
     """
     key = f"{prefix}_{field}"
     return os.environ.get(key, "") or _default(field) or _builtin_default(prefix, key)
+
+
+def embed_dimensions() -> int | None:
+    """Configured embedding width (``EMBED_DIMENSIONS``), or ``None`` if unset.
+
+    ``None`` means "let the model use its native default": the built-in NVIDIA
+    embedders emit 2048, which is also ``PostgresVDB``'s default table width, so
+    the two already agree. Deployments whose model defaults to a different width
+    (e.g. DashScope ``text-embedding-v4`` -> 1024) set this so the embedding
+    request asks for exactly the width the vector store's column expects. Both
+    the embedder and the VDB read this one value, so they cannot drift apart.
+    """
+    raw = os.environ.get("EMBED_DIMENSIONS", "").strip()
+    return int(raw) if raw else None

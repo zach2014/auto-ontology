@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
 import httpx
 from openai import APIStatusError, Omit, OpenAI
 
-from auto_ontology.utils.model_config import resolve
+from auto_ontology.utils.model_config import embed_dimensions, resolve
 from auto_ontology.vdb.records import write_embedded_rows
 
 if TYPE_CHECKING:
@@ -51,11 +51,6 @@ InputType = Literal["passage", "query"]
 # the inference-api nvfp4 deployment drops it: the hosted
 # ``nvidia/nemotron-3.5-embed-1b`` on build.nvidia.com honours ``input_type``.
 _TEXT_PREFIXED_MODELS = ("nemotron-3.5-embed-1b-nvfp4",)
-
-# Each field falls back to DEFAULT_MODELS_<field>.
-_EMBED_ENDPOINT = resolve("EMBED", "ENDPOINT")
-_EMBED_MODEL = resolve("EMBED", "MODEL")
-_EMBED_API_KEY = resolve("EMBED", "API_KEY")
 
 # Per-request retries inside the client, for 408/409/429/5xx and dropped
 # connections. They back off for seconds; the chunk-level retry below is the
@@ -93,16 +88,31 @@ class EmbedParams:
     embed_invoke_url: str
     api_key: str = field(default="", repr=False)
     embed_modality: str = "text"
+    # Output width to request from the endpoint. ``None`` omits the field and
+    # lets the model use its native default (the NVIDIA embedders emit 2048).
+    # Set it to pin the width to the vector store's column when the model's
+    # default differs; see ``embed_dimensions``.
+    dimensions: int | None = None
     inference_batch_size: int = 32
     nim_http_max_concurrent: int = 32
     request_timeout_s: float = 600.0
 
 
 def get_embed_params() -> EmbedParams:
+    """The one place ``EmbedParams`` is built; resolves config at call time.
+
+    Centralising construction here is what keeps the requested width and the
+    vector store's column width in lockstep (see ``embed_dimensions``): server
+    saves, ingestion, the semantic embedder and the FK retriever all ask for
+    the same width, so none of them can fall back to a model's own default
+    (DashScope text-embedding-v4 -> 1024) and fail the pgvector write with
+    "expected 2048 dimensions".
+    """
     return EmbedParams(
-        embed_invoke_url=_EMBED_ENDPOINT,
-        model_name=_EMBED_MODEL,
-        api_key=_EMBED_API_KEY,
+        embed_invoke_url=resolve("EMBED", "ENDPOINT"),
+        model_name=resolve("EMBED", "MODEL"),
+        api_key=resolve("EMBED", "API_KEY"),
+        dimensions=embed_dimensions(),
     )
 
 
@@ -155,6 +165,24 @@ def _text_prefix(model_name: str, input_type: InputType) -> str:
     return ""
 
 
+# Endpoints that refuse the NIM-sized default batch, matched as substrings of
+# the endpoint URL. DashScope's compatible-mode /embeddings accepts at most 10
+# inputs per request for its text-embedding models; sending the default 32
+# draws a 400 InvalidParameter ("batch size ... should not be larger than 10")
+# on every request, which the chunk retry correctly treats as fatal -- so the
+# whole ingest embeds nothing until the batch fits the endpoint's limit.
+_ENDPOINT_MAX_BATCH: tuple[tuple[str, int], ...] = (("dashscope.aliyuncs.com", 10),)
+
+
+def _request_batch_size(params: EmbedParams) -> int:
+    """Texts per HTTP request: the configured batch, capped to the endpoint's limit."""
+    size = max(1, params.inference_batch_size)
+    for marker, cap in _ENDPOINT_MAX_BATCH:
+        if marker in params.embed_invoke_url:
+            size = min(size, cap)
+    return size
+
+
 def embed_texts(
     texts: list[str],
     params: EmbedParams,
@@ -181,10 +209,19 @@ def embed_texts(
     client = _client(params)
     if retries is not None:
         client = client.with_options(max_retries=retries)
-    batches = list(itertools.batched(to_send, max(1, params.inference_batch_size)))
+    batches = list(itertools.batched(to_send, _request_batch_size(params)))
     prefix = _text_prefix(params.model_name, input_type)
 
     def _embed_batch(indices: tuple[int, ...]) -> None:
+        # ``dimensions`` is opt-in: when unset the field is omitted so the
+        # request body is unchanged and endpoints/models that already match the
+        # store's width behave exactly as before. When set, it pins the output
+        # width to the vector store's column, so a model that defaults to another
+        # width (DashScope text-embedding-v4 -> 1024) cannot drift from it and
+        # draw "expected N dimensions" from pgvector on the write path.
+        extra: dict[str, Any] = {}
+        if params.dimensions is not None:
+            extra["dimensions"] = params.dimensions
         response = client.embeddings.create(
             model=params.model_name,
             input=[prefix + stripped[i] for i in indices],
@@ -196,6 +233,7 @@ def embed_texts(
             },
             timeout=timeout or params.request_timeout_s,
             extra_headers=None if params.api_key else _NO_AUTH,
+            **extra,
         )
         returned = [item.index for item in response.data]
         if sorted(returned) != list(range(len(indices))):
@@ -271,7 +309,7 @@ def embed_chunk_size(params: EmbedParams) -> int:
     lost to — or redone by — a mid-run failure, larger ones mean less pgvector
     round-tripping.
     """
-    return max(1, params.inference_batch_size * params.nim_http_max_concurrent)
+    return max(1, _request_batch_size(params) * params.nim_http_max_concurrent)
 
 
 def _embedded_row_count(frame: "pd.DataFrame") -> int:
@@ -377,7 +415,7 @@ def batch_embed_chunks(
         size,
         params.embed_invoke_url,
         params.model_name,
-        params.inference_batch_size,
+        _request_batch_size(params),
         params.nim_http_max_concurrent,
     )
 

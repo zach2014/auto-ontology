@@ -822,3 +822,23 @@ def test_declared_fk_onto_the_column_itself_is_rejected() -> None:
         assert semantic_fk.resolve_semantic_fks("database") == 0
 
     merge.assert_not_called()
+
+
+def test_the_fk_retriever_requests_the_store_width(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The FK-suggester's retriever must ask for the store's width, like every path.
+
+    It builds its own ``EmbedParams``, so a missing width makes its search
+    vectors come back at the model's default (DashScope text-embedding-v4
+    -> 1024) while the semantic-layer column is 2048 wide.
+    """
+    monkeypatch.setenv("EMBED_API_KEY", "sk-test")
+    monkeypatch.setenv("EMBED_DIMENSIONS", "2048")
+    monkeypatch.setenv("POSTGRES_USER", "u")
+    monkeypatch.setenv("POSTGRES_PASSWORD", "p")
+
+    retriever = semantic_fk._build_retriever("shop")
+
+    assert retriever is not None
+    assert retriever.embed_params.dimensions == 2048

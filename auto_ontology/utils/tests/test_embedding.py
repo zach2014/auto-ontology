@@ -28,6 +28,7 @@ from auto_ontology.utils.embedding import (
     _is_fatal,
     _embed_with_retry,
     batch_embed,
+    embed_chunk_size,
     embed_rows,
     embed_texts,
 )
@@ -279,6 +280,179 @@ def test_a_bad_key_fails_at_once(endpoint) -> None:
     with pytest.raises(AuthenticationError):
         embed_texts(["a"], _params(), "passage")
     assert len(seen) == 1
+
+
+# ---------------------------------------------------------------------------
+# Endpoint batch-size limits
+# ---------------------------------------------------------------------------
+#
+# DashScope's compatible-mode /embeddings rejects any request with more than 10
+# inputs ("batch size is invalid, it should not be larger than 10"). The NIM
+# default of 32 therefore 400s on every request and the whole ingest embeds
+# nothing. The per-request batch must be capped to what the endpoint accepts.
+
+_DASHSCOPE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+
+def _dashscope_limit(request: httpx.Request) -> httpx.Response:
+    """Mimic DashScope: refuse batches larger than 10 with its exact 400."""
+    body = json.loads(request.content)
+    if len(body["input"]) > 10:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": (
+                        "<400> InternalError.Algo.InvalidParameter: Value error, "
+                        "batch size is invalid, it should not be larger than 10.: "
+                        "input.contents"
+                    ),
+                    "type": "InvalidParameter",
+                    "param": None,
+                    "code": "InvalidParameter",
+                }
+            },
+        )
+    return _ok(request)
+
+
+def test_dashscope_batch_is_capped_to_the_endpoint_limit(endpoint) -> None:
+    """32 texts on DashScope must split into requests of <=10, not one 400."""
+    seen = endpoint(_dashscope_limit)
+    texts = [f"text {i}" for i in range(32)]
+
+    vectors = embed_texts(texts, _params(embed_invoke_url=_DASHSCOPE_URL), "passage")
+
+    assert vectors == [_vector(t) for t in texts]
+    assert seen
+    assert all(len(json.loads(r.content)["input"]) <= 10 for r in seen)
+
+
+def test_an_explicit_batch_larger_than_the_limit_is_still_capped(endpoint) -> None:
+    seen = endpoint(_dashscope_limit)
+    texts = [f"t {i}" for i in range(25)]
+
+    vectors = embed_texts(
+        texts,
+        _params(embed_invoke_url=_DASHSCOPE_URL, inference_batch_size=50),
+        "passage",
+    )
+
+    assert vectors == [_vector(t) for t in texts]
+    assert all(len(json.loads(r.content)["input"]) <= 10 for r in seen)
+
+
+def test_an_explicit_batch_smaller_than_the_limit_is_respected(endpoint) -> None:
+    seen = endpoint(_dashscope_limit)
+    texts = [f"t {i}" for i in range(12)]
+
+    embed_texts(
+        texts,
+        _params(embed_invoke_url=_DASHSCOPE_URL, inference_batch_size=4),
+        "passage",
+    )
+
+    assert sorted(len(json.loads(r.content)["input"]) for r in seen) == [4, 4, 4]
+
+
+def test_a_non_dashscope_endpoint_keeps_the_configured_batch(endpoint) -> None:
+    """The cap must not slow down NIM endpoints, which accept the full 32."""
+    seen = endpoint(_ok)
+    texts = [f"t {i}" for i in range(32)]
+
+    embed_texts(
+        texts,
+        _params(embed_invoke_url="https://integrate.api.nvidia.com/v1"),
+        "passage",
+    )
+
+    assert len(seen) == 1
+    assert len(json.loads(seen[0].content)["input"]) == 32
+
+
+def test_chunk_size_reflects_the_capped_batch() -> None:
+    params = _params(embed_invoke_url=_DASHSCOPE_URL)
+    assert embed_chunk_size(params) == 10 * params.nim_http_max_concurrent
+
+
+def test_chunk_size_is_unchanged_for_other_endpoints() -> None:
+    params = _params(embed_invoke_url="https://integrate.api.nvidia.com/v1")
+    assert (
+        embed_chunk_size(params)
+        == params.inference_batch_size * params.nim_http_max_concurrent
+    )
+
+
+def test_ingest_embeds_every_row_against_a_batch_limited_endpoint(endpoint) -> None:
+    """The full ingest path must embed the rows, not drop them to a fatal 400.
+
+    Reproduces the reported failure: ``batch_embed`` -> chunk retry ->
+    ``_embed_frame`` on DashScope, where an over-sized batch 400s, is marked
+    fatal, and the chunk is abandoned with no embeddings.
+    """
+    endpoint(_dashscope_limit)
+    texts = [f"row {i}" for i in range(40)]
+
+    out = batch_embed(_rows(*texts), _params(embed_invoke_url=_DASHSCOPE_URL))
+
+    assert len(out) == len(texts)
+    assert all(m.get("embedding") for m in out["metadata"])
+
+
+# ---------------------------------------------------------------------------
+# Embedding width (dimensions)
+# ---------------------------------------------------------------------------
+#
+# The vector store's column is created at a fixed width (PostgresVDB defaults to
+# 2048, the built-in NVIDIA embedder's native output). A model whose *default*
+# differs -- DashScope text-embedding-v4 emits 1024 -- must be asked for the
+# store's width via the OpenAI ``dimensions`` field, or every write draws
+# "expected 2048 dimensions, not 1024" from pgvector. The field is opt-in so the
+# request body stays unchanged for endpoints that already match the store.
+
+
+def test_dimensions_is_sent_when_configured(endpoint) -> None:
+    seen = endpoint(_ok)
+    embed_texts(["orders"], _params(dimensions=2048), "passage")
+    assert json.loads(seen[0].content)["dimensions"] == 2048
+
+
+def test_dimensions_is_omitted_when_unset(endpoint) -> None:
+    """The default request must stay byte-for-byte the NIM-shaped body."""
+    seen = endpoint(_ok)
+    embed_texts(["orders"], _params(), "passage")
+    assert "dimensions" not in json.loads(seen[0].content)
+
+
+def test_get_embed_params_reads_configured_dimensions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBED_DIMENSIONS", "2048")
+    assert embedding.get_embed_params().dimensions == 2048
+
+
+def test_get_embed_params_dimensions_unset_leaves_model_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EMBED_DIMENSIONS", raising=False)
+    assert embedding.get_embed_params().dimensions is None
+
+
+def test_vdb_table_width_follows_the_same_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The embed request and the store column read one value, so they can't drift."""
+    from auto_ontology.vdb import get_semantic_vdb
+
+    monkeypatch.setenv("POSTGRES_USER", "u")
+    monkeypatch.setenv("POSTGRES_PASSWORD", "p")
+    monkeypatch.setenv("EMBED_DIMENSIONS", "1024")
+    assert get_semantic_vdb().vector_size == 1024
+    assert embedding.get_embed_params().dimensions == 1024
+
+    monkeypatch.delenv("EMBED_DIMENSIONS", raising=False)
+    assert get_semantic_vdb().vector_size == 2048  # PostgresVDB default
+    assert embedding.get_embed_params().dimensions is None
 
 
 # ---------------------------------------------------------------------------

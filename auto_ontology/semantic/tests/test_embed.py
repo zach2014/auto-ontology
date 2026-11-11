@@ -6,7 +6,13 @@
 
 from __future__ import annotations
 
-from auto_ontology.semantic.embed import _build_rows, _format_sample_values
+import pytest
+
+from auto_ontology.semantic.embed import (
+    _build_rows,
+    _format_sample_values,
+    build_semantic_embedder,
+)
 
 
 def test_format_sample_values_handles_legacy_json_string_and_native_list() -> None:
@@ -68,3 +74,27 @@ def test_an_undocumented_column_embeds_its_name_and_samples() -> None:
     assert _attr_text(sample_values='["a"]') == (
         "ColumnAttribute: Total of Term Order.  Sample values: a."
     )
+
+
+def test_build_semantic_embedder_requests_the_store_width(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The inline semantic embedder must ask for the store's width.
+
+    It builds its own ``EmbedParams``, so a missing width makes every Term and
+    ColumnAttribute embed at the model's default (DashScope text-embedding-v4
+    -> 1024) and fail the write with pgvector's "expected 2048 dimensions, not
+    1024" -- the reported failure: the ingest embeds everything, then the whole
+    write to the semantic layer fails.
+    """
+    monkeypatch.setenv("EMBED_API_KEY", "sk-test")
+    monkeypatch.setenv("EMBED_MODEL", "text-embedding-v4")
+    monkeypatch.setenv("EMBED_ENDPOINT", "https://embed.example/v1")
+    monkeypatch.setenv("EMBED_DIMENSIONS", "2048")
+    monkeypatch.setenv("POSTGRES_USER", "u")
+    monkeypatch.setenv("POSTGRES_PASSWORD", "p")
+
+    embedder = build_semantic_embedder("shop", reset=False)
+
+    assert embedder is not None
+    assert embedder.embed_params.dimensions == 2048

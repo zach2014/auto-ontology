@@ -69,6 +69,15 @@ def get_vdb(
         "collection_name": collection_name,
         "schema_name": VDB_SCHEMA,
     }
+    # Keep the table width in lockstep with the width the embedder requests.
+    # Imported lazily: ``utils`` imports the VDB back (via retriever), so a
+    # module-level import here would be circular. Unset -> PostgresVDB's 2048
+    # default, which matches the built-in NVIDIA embedder's native output.
+    from auto_ontology.utils.model_config import embed_dimensions
+
+    dimensions = embed_dimensions()
+    if dimensions is not None:
+        kwargs["vector_size"] = dimensions
     if database_name:
         kwargs["database_name"] = database_name
     return PostgresVDB(reset=reset, **kwargs)
