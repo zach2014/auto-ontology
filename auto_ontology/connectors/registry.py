@@ -9,9 +9,14 @@ from __future__ import annotations
 import logging
 import os
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-from auto_ontology.catalog.table_filter import TableFilter, from_connection
+from auto_ontology.catalog.table_filter import (
+    ALLOW_KEY,
+    DENY_KEY,
+    TableFilter,
+    from_connection,
+)
 from auto_ontology.connectors.base import SQLDatabase
 
 from auto_ontology.connectors.connection_string_factory import build_connection_string
@@ -117,6 +122,34 @@ def _table_filter(connection: dict) -> TableFilter:
         logger.exception(
             "Ignoring invalid table filter on connection %r",
             connection.get("database"),
+        )
+        return TableFilter()
+
+
+def _table_filter_from_url(connection_string: str) -> TableFilter:
+    """Build the allow/deny filter off a connection URL's query params.
+
+    A connection stored by the UI carries a dict the filter keys live in;
+    ``CONNECTION_STRINGS`` has only the URL, so the same two fields ride in its
+    query string — ``?table_allow_regex=...`` / ``?table_deny_regex=...``.
+    Drivers parse the URL for host/user/database and ignore the query part.
+
+    A malformed pattern is logged and dropped rather than raised, matching
+    :func:`_table_filter`: one bad pattern must not stop the other connections
+    from loading.
+    """
+    params = parse_qs(urlparse(connection_string).query)
+    connection = {
+        key: params[key][0] for key in (ALLOW_KEY, DENY_KEY) if params.get(key)
+    }
+    if not connection:
+        return TableFilter()
+    try:
+        return from_connection(connection)
+    except ValueError:
+        logger.exception(
+            "Ignoring invalid table filter on connection string %s",
+            _redact(connection_string),
         )
         return TableFilter()
 
@@ -291,11 +324,15 @@ def get_connectors() -> list[SQLDatabase]:
             logger.exception("Failed to load connection strings from the catalog")
             specs = []
         if not specs:
-            # CONNECTION_STRINGS carries no connection dict, so an env-configured
-            # connection cannot express a table filter.
+            # CONNECTION_STRINGS carries no connection dict, but its URLs can
+            # carry the same table filter the UI stores on one: a
+            # ``?table_allow_regex=...`` / ``?table_deny_regex=...`` query
+            # parameter. Without it an env-configured warehouse is ingested
+            # whole — for a multi-tenant source that is tens of thousands of
+            # relations and millions of columns, and the ingest OOMs mid-parse.
             raw = os.environ.get("CONNECTION_STRINGS", "")
             specs = [
-                (connection_string, None, TableFilter())
+                (connection_string, None, _table_filter_from_url(connection_string))
                 for connection_string in parse_connection_strings(raw)
             ]
         if not specs:
