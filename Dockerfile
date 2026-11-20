@@ -79,12 +79,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # The pinned base image predates later Ubuntu security fixes (libssl3, gpgv,
 # ...), so apply them before installing anything on top.
+#
+# tzdata supplies /usr/share/zoneinfo, which glibc needs to resolve TZ. Without
+# it, TZ=Asia/Shanghai falls back to UTC and log timestamps (logging's localtime
+# converter) stay UTC; the pip tzdata only feeds Python's zoneinfo module, not
+# the C library that time.localtime / logging actually use.
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
- && apt-get install -y --no-install-recommends \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         libpq5 \
         tini \
+        tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 1000 auto_ontology \
  && useradd  --system --uid 1000 --gid auto_ontology --home /app --shell /usr/sbin/nologin auto_ontology

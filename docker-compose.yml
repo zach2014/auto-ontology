@@ -2,6 +2,8 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+name: ${PROJECT_NAME:-example}
+
 services:
   postgres:
     image: pgvector/pgvector:pg17
@@ -10,6 +12,7 @@ services:
     ports:
       - "${POSTGRES_PORT}:5432"
     environment:
+      TZ: Asia/Shanghai
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DATABASE}
@@ -28,6 +31,7 @@ services:
     ports:
       - "5050:80"
     environment:
+      TZ: Asia/Shanghai
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
       PGADMIN_CONFIG_SERVER_MODE: "True"
@@ -48,6 +52,7 @@ services:
     env_file:
       - .env
     environment:
+      TZ: Asia/Shanghai
       POSTGRES_HOST: postgres
       # In-network port; POSTGRES_PORT in .env is the host-side mapping.
       POSTGRES_PORT: "5432"
@@ -91,6 +96,7 @@ services:
     env_file:
       - .env
     environment:
+      TZ: Asia/Shanghai
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
     depends_on:
@@ -114,6 +120,7 @@ services:
     env_file:
       - .env
     environment:
+      TZ: Asia/Shanghai
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
     command: ["migrate"]
@@ -139,6 +146,7 @@ services:
     env_file:
       - .env
     environment:
+      TZ: Asia/Shanghai
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
     command: ["sh", "prisma/migrate.sh"]
@@ -161,6 +169,7 @@ services:
     env_file:
       - .env
     environment:
+      TZ: Asia/Shanghai
       PYTHON_API_URL: ${PYTHON_API_URL:-http://auto-ontology:3001}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
