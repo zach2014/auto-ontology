@@ -231,6 +231,37 @@ class FkHitSelection(BaseModel):
     rationale: str = Field(default="")
 
 
+class ExtensionParentSelection(BaseModel):
+    """LLM output: the table another table extends, or null when none."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    parent_table_id: str | None = Field(
+        ...,
+        description=(
+            "The table_id of the candidate whose rows this table's primary key "
+            "identifies, exactly as shown in the candidate list. Return null when "
+            "the table is an entity of its own or no candidate is a confident match."
+        ),
+    )
+    rationale: str = Field(default="")
+
+
+class FkMeaningJudgement(BaseModel):
+    """LLM output: whether an inferred FK refers to its target, judged by meaning."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    references: bool = Field(
+        ...,
+        description=(
+            "True when each value of the source column identifies one row of the "
+            "target table, the way a foreign key does."
+        ),
+    )
+    rationale: str = Field(default="")
+
+
 class SemanticFkJoinDefaultSelection(BaseModel):
     """LLM output selecting one FK column as the default join relationship."""
 
